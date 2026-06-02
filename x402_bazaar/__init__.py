@@ -9,6 +9,8 @@ from x402_bazaar.exceptions import (
     InvalidConfigError,
     NetworkError,
     PaymentError,
+    PaymentNotChargedError,
+    PaymentRefundedError,
     TimeoutError,
 )
 from x402_bazaar.wallet import decrypt_wallet, encrypt_wallet, generate_wallet
@@ -21,6 +23,8 @@ __all__ = [
     "BazaarError",
     "PaymentError",
     "InsufficientBalanceError",
+    "PaymentNotChargedError",
+    "PaymentRefundedError",
     "BudgetExceededError",
     "ApiError",
     "NetworkError",
@@ -28,4 +32,4 @@ __all__ = [
     "InvalidConfigError",
 ]
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"

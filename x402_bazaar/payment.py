@@ -236,21 +236,31 @@ class PaymentHandler:
     # ── 402 Payment Flow ─────────────────────────────────────────────
 
     def should_use_facilitator(self, details: PaymentDetails) -> bool:
-        """Check if EIP-3009 facilitator should be used."""
+        """Check if EIP-3009 facilitator should be used for this payment."""
         if self.network != "polygon":
             return False
-        # Check if any network in the 402 response has a facilitator
+        # Top-level facilitator shorthand
+        if details.facilitator:
+            return True
+        # Per-network facilitator URL in the networks list
         for net in details.networks:
             if net.network == "polygon" and net.facilitator:
                 return True
         return False
 
     def get_facilitator_url(self, details: PaymentDetails) -> str | None:
-        """Get facilitator URL from payment details."""
+        """Return the EIP-3009 facilitator URL for the current network, or None."""
+        # Top-level shorthand wins
+        if details.facilitator:
+            return details.facilitator
         for net in details.networks:
             if net.network == self.network and net.facilitator:
                 return net.facilitator
         return None
+
+    def _is_split_native(self, details: PaymentDetails) -> bool:
+        """Return True when the backend requests a two-transfer split_native payment."""
+        return details.payment_mode in ("split_native",)
 
     async def pay(
         self,
@@ -258,30 +268,112 @@ class PaymentHandler:
         *,
         client: httpx.AsyncClient | None = None,
     ) -> PaymentResult:
-        """Execute payment based on 402 details."""
+        """Execute payment based on the 402 payment_details.
+
+        Three modes (determined by ``payment_mode``):
+        - ``split_native``  — two on-chain transfers: 95 % → provider_wallet,
+                              5 % → recipient (platform wallet).
+        - ``facilitator``   — single EIP-3009 gas-free transfer via the
+                              facilitator endpoint (Polygon only).
+        - legacy / default  — single on-chain transfer to ``recipient``.
+        """
         amount = details.amount
-        recipient = details.recipient
 
-        if not recipient:
-            raise PaymentError("No payment recipient in 402 response", amount=amount)
+        # ── Mode 1: split_native ──────────────────────────────────────
+        if self._is_split_native(details):
+            return await self._pay_split(details, client=client)
 
-        # Check balance
-        balance = await self.get_balance(client=client)
-        if balance < amount:
-            raise InsufficientBalanceError(balance, amount)
-
-        # Try facilitator (gas-free) first
+        # ── Mode 2: EIP-3009 via facilitator (Polygon) ───────────────
         facilitator_url = self.get_facilitator_url(details)
         if facilitator_url and self.should_use_facilitator(details):
+            recipient = details.provider_wallet or details.recipient
+            if not recipient:
+                raise PaymentError("No recipient in facilitator payment", amount=amount)
+            balance = await self.get_balance(client=client)
+            if balance < amount:
+                raise InsufficientBalanceError(balance, amount)
             return await self.send_via_facilitator(
                 recipient, amount, facilitator_url, client=client
             )
 
-        # Direct transfer
+        # ── Mode 3: legacy single transfer ───────────────────────────
+        recipient = details.recipient
+        if not recipient:
+            raise PaymentError("No payment recipient in 402 response", amount=amount)
+
+        balance = await self.get_balance(client=client)
+        if balance < amount:
+            raise InsufficientBalanceError(balance, amount)
+
         return await self.send_usdc(recipient, amount, client=client)
 
+    async def _pay_split(
+        self,
+        details: PaymentDetails,
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> PaymentResult:
+        """Two on-chain transfers for split_native mode.
+
+        Sends 95 % to ``provider_wallet`` and (best-effort) 5 % to ``recipient``
+        (the platform wallet).  Returns a ``PaymentResult`` whose ``tx_hash`` is
+        the *provider* transaction — the same convention the MCP server uses for
+        ``X-Payment-TxHash-Provider``.
+        """
+        amount = details.amount
+        split = details.split
+        provider_wallet = details.provider_wallet or (split.provider_wallet if split else None)
+        platform_wallet = details.recipient  # platform wallet
+
+        if not provider_wallet:
+            raise PaymentError("split_native payment missing provider_wallet", amount=amount)
+        if not platform_wallet:
+            raise PaymentError(
+                "split_native payment missing recipient (platform wallet)", amount=amount
+            )
+
+        # Compute amounts — prefer explicit split figures from the server
+        if split and split.provider_amount > 0:
+            provider_amount = split.provider_amount
+            platform_amount = (
+                split.platform_amount if split.platform_amount > 0 else amount - provider_amount
+            )
+        else:
+            provider_amount = round(amount * 0.95, 9)
+            platform_amount = round(amount - provider_amount, 9)
+
+        # Balance check against the full amount
+        balance = await self.get_balance(client=client)
+        if balance < amount:
+            raise InsufficientBalanceError(balance, amount)
+
+        # TX1 — provider (95 %)
+        provider_result = await self.send_usdc(provider_wallet, provider_amount, client=client)
+
+        # TX2 — platform (5 %, best-effort: never block the caller if it fails)
+        platform_tx_hash: str | None = None
+        if platform_amount > 0:
+            try:
+                platform_result = await self.send_usdc(
+                    platform_wallet, platform_amount, client=client
+                )
+                platform_tx_hash = platform_result.tx_hash
+            except Exception as exc:
+                logger.warning("split_native: platform fee transfer failed (best-effort): %s", exc)
+
+        return PaymentResult(
+            tx_hash=provider_result.tx_hash,
+            explorer=provider_result.explorer,
+            from_address=self.address,
+            amount=amount,
+            chain=self.network,
+            # Carry the platform tx hash so the client can send it as
+            # X-Payment-TxHash-Platform if needed.
+            platform_tx_hash=platform_tx_hash,
+        )
+
     def pay_sync(self, details: PaymentDetails) -> PaymentResult:
-        """Synchronous payment."""
+        """Synchronous payment — delegates to the async ``pay()`` method."""
         import asyncio
 
         try:

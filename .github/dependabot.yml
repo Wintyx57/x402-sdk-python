@@ -1,0 +1,54 @@
+# Dependabot — weekly security + minor updates.
+#
+# Scope:
+#  - pip (production + dev deps)
+#  - github-actions (SHA-pinned actions refresh suggestions)
+#
+# Strategy:
+#  - Group semantically-equivalent updates to avoid PR firehose.
+#  - Security updates are always separate (highest priority).
+#  - Major bumps require manual triage.
+
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "Europe/Paris"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      test-deps:
+        patterns:
+          - "pytest*"
+          - "pytest-asyncio"
+          - "httpx"
+      lint-deps:
+        patterns:
+          - "ruff"
+          - "mypy"
+          - "black"
+      langchain-ecosystem:
+        patterns:
+          - "langchain*"
+          - "langchain-core"
+          - "langchain-community"
+      web3-ecosystem:
+        patterns:
+          - "web3"
+          - "eth-*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "Europe/Paris"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore(ci)"

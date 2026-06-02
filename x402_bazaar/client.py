@@ -26,6 +26,8 @@ from x402_bazaar.chains import (
 from x402_bazaar.exceptions import (
     ApiError,
     InvalidConfigError,
+    PaymentNotChargedError,
+    PaymentRefundedError,
     TimeoutError,
 )
 from x402_bazaar.payment import PaymentHandler, parse_402_response
@@ -33,6 +35,8 @@ from x402_bazaar.types import (
     BudgetStatus,
     CallResult,
     HealthResponse,
+    PaymentDetails,
+    PaymentResult,
     ServiceInfo,
 )
 from x402_bazaar.wallet import load_or_create_wallet
@@ -360,6 +364,71 @@ class X402Client:
 
         raise ApiError(resp.text, resp.status_code, url)
 
+    # ── 402 helpers ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _build_retry_headers(
+        result: PaymentResult,
+        network: str,
+        address: str,
+        details: PaymentDetails,
+    ) -> dict[str, str]:
+        """Return the correct proof headers for a post-payment retry.
+
+        For split_native mode the server expects separate provider / platform
+        hashes.  For all other modes a single ``X-Payment-TxHash`` is sent.
+        The ``X-Payment-Chain`` and ``X-Agent-Wallet`` headers are always
+        included as required by the canonical protocol.
+        """
+        headers: dict[str, str] = {
+            "X-Payment-Chain": network,
+            "X-Agent-Wallet": address,
+        }
+
+        is_split = details.payment_mode in ("split_native",)
+
+        if is_split:
+            headers["X-Payment-TxHash-Provider"] = result.tx_hash
+            if result.platform_tx_hash:
+                headers["X-Payment-TxHash-Platform"] = result.platform_tx_hash
+        else:
+            headers["X-Payment-TxHash"] = result.tx_hash
+
+        return headers
+
+    def _apply_payment_status(
+        self,
+        call_result: CallResult,
+        details: PaymentDetails,
+        service_id: str,
+        result: PaymentResult,
+    ) -> CallResult:
+        """Check ``_payment_status`` in a 200 response body and raise or annotate.
+
+        - ``"not_charged"`` → ``PaymentNotChargedError`` (money was sent on-chain
+          but the server rejected the call; budget is *not* recorded).
+        - ``"refunded"``    → ``PaymentRefundedError`` (server refunded the payment;
+          budget is reversed and service is blacklisted).
+        - anything else / absent → annotate with tx metadata and return normally.
+        """
+        status = call_result.raw.get("_payment_status")
+
+        if status == "not_charged":
+            raise PaymentNotChargedError(tx_hash=result.tx_hash, amount=details.amount)
+
+        if status == "refunded":
+            self._budget.reverse(details.amount)
+            self._blacklist[service_id] = time.time()
+            raise PaymentRefundedError(tx_hash=result.tx_hash, amount=details.amount)
+
+        # Normal success — annotate with payment metadata
+        call_result.tx_hash = result.tx_hash
+        call_result.payment_amount = details.amount
+        call_result.chain = self._network
+        return call_result
+
+    # ── Sync 402 handler ─────────────────────────────────────────────
+
     def _handle_402_sync(
         self,
         resp: httpx.Response,
@@ -381,23 +450,20 @@ class X402Client:
         # Pay
         result = self._payment.pay_sync(details)
 
-        # Record spending
+        # Record spending (before retry — mirrors MCP reference behaviour)
         self._budget.record(details.amount)
 
         # Retry with payment proof
         client = self._get_sync_client()
         url = f"{self._base_url}/api/call/{service_id}"
+        retry_headers = self._build_retry_headers(result, self._network, self._address, details)
 
-        for attempt in range(max_retries):
+        for _attempt in range(max_retries):
             try:
                 retry_resp = client.post(
                     url,
                     json=params or {},
-                    headers={
-                        "X-Payment-TxHash": result.tx_hash,
-                        "X-Payment-Chain": self._network,
-                        "X-Agent-Wallet": self._address,
-                    },
+                    headers=retry_headers,
                     timeout=timeout,
                 )
             except httpx.TimeoutException:
@@ -405,21 +471,14 @@ class X402Client:
 
             if retry_resp.status_code == 200:
                 call_result = self._parse_success(retry_resp, service_id)
-                call_result.tx_hash = result.tx_hash
-                call_result.payment_amount = details.amount
-                call_result.chain = self._network
-
-                # Check for auto-refund
-                if call_result.raw.get("_payment_status") == "refunded":
-                    self._budget.reverse(details.amount)
-                    self._blacklist[service_id] = time.time()
-
-                return call_result
+                return self._apply_payment_status(call_result, details, service_id, result)
 
             if retry_resp.status_code != 402:
                 raise ApiError(retry_resp.text, retry_resp.status_code, url)
 
         raise ApiError("Payment accepted but service still returned 402", 402, url)
+
+    # ── Async 402 handler ────────────────────────────────────────────
 
     async def _handle_402_async(
         self,
@@ -448,17 +507,14 @@ class X402Client:
 
         # Retry with payment proof
         url = f"{self._base_url}/api/call/{service_id}"
+        retry_headers = self._build_retry_headers(result, self._network, self._address, details)
 
-        for attempt in range(max_retries):
+        for _attempt in range(max_retries):
             try:
                 retry_resp = await client.post(
                     url,
                     json=params or {},
-                    headers={
-                        "X-Payment-TxHash": result.tx_hash,
-                        "X-Payment-Chain": self._network,
-                        "X-Agent-Wallet": self._address,
-                    },
+                    headers=retry_headers,
                     timeout=timeout,
                 )
             except httpx.TimeoutException:
@@ -466,15 +522,7 @@ class X402Client:
 
             if retry_resp.status_code == 200:
                 call_result = self._parse_success(retry_resp, service_id)
-                call_result.tx_hash = result.tx_hash
-                call_result.payment_amount = details.amount
-                call_result.chain = self._network
-
-                if call_result.raw.get("_payment_status") == "refunded":
-                    self._budget.reverse(details.amount)
-                    self._blacklist[service_id] = time.time()
-
-                return call_result
+                return self._apply_payment_status(call_result, details, service_id, result)
 
             if retry_resp.status_code != 402:
                 raise ApiError(retry_resp.text, retry_resp.status_code, url)

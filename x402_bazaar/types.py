@@ -44,28 +44,44 @@ class NetworkInfo(BaseModel):
 
 
 class SplitInfo(BaseModel):
-    """Payment split details."""
+    """Payment split details — included by the backend in split_native mode."""
 
     provider_amount: float = 0
     platform_amount: float = 0
     provider_percent: int = 95
     platform_percent: int = 5
+    # provider_wallet is echoed here for convenience alongside the split amounts
+    provider_wallet: str | None = None
+    platform_wallet: str | None = None
 
 
 class PaymentDetails(BaseModel):
-    """Payment information from 402 response."""
+    """Payment information from 402 response.
+
+    The ``payment_mode`` field drives which payment path is used:
+    - ``None`` / absent  → legacy (single transfer to ``recipient``)
+    - ``"split_native"`` → two on-chain transfers: 95 % to ``provider_wallet``,
+                           5 % to ``recipient`` (the platform wallet)
+    - ``"split_platform"`` → single transfer to ``provider_wallet`` + platform fee
+                              handled separately (external-split MCP path)
+    - ``"facilitator"``  → EIP-3009 gas-free via ``facilitator`` URL
+    """
 
     amount: float
     currency: str = "USDC"
     network: str = "base"
     chainId: int = 8453
     networks: list[NetworkInfo] = Field(default_factory=list)
+    # Platform (legacy) recipient — the address the platform wallet receives
     recipient: str = ""
     accepted: list[str] = Field(default_factory=list)
     action: str = ""
+    # Split / facilitator fields (populated in non-legacy modes)
     provider_wallet: str | None = None
     split: SplitInfo | None = None
     payment_mode: str | None = None
+    # Facilitator URL at the details level (shorthand, also in networks[].facilitator)
+    facilitator: str | None = None
 
 
 class FreeTierInfo(BaseModel):
@@ -136,3 +152,6 @@ class PaymentResult(BaseModel):
     from_address: str = ""
     amount: float = 0
     chain: str = ""
+    # Set when a split_native payment sends two transactions.
+    # Carries the platform (5 %) tx hash for X-Payment-TxHash-Platform header.
+    platform_tx_hash: str | None = None

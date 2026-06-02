@@ -32,9 +32,10 @@ def test_base_config():
 def test_skale_config():
     cfg = CHAINS["skale"]
     assert cfg.chain_id == 1187947933
-    assert cfg.usdc_decimals == 18
+    # on-chain decimals() on 0x85889c8c714505E0c94b30fcfcF64fE3Ac8FCb20 returns 6 (P0 fix)
+    assert cfg.usdc_decimals == 6
     assert cfg.confirmations == 1
-    assert cfg.usdc_unit == 10**18
+    assert cfg.usdc_unit == 10**6
     assert cfg.native_currency == "CREDITS"
 
 

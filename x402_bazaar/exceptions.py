@@ -52,6 +52,40 @@ class BudgetExceededError(BazaarError):
         )
 
 
+class PaymentNotChargedError(PaymentError):
+    """Server returned HTTP 200 but marked the payment as not_charged.
+
+    The payment was sent on-chain but the backend did not accept it
+    (e.g. invalid params, free-tier still active, or a gatekeeper rejection).
+    The ``tx_hash`` attribute carries the on-chain transaction that was sent
+    so the caller can investigate or retry.
+    """
+
+    def __init__(self, tx_hash: str | None = None, amount: float | None = None) -> None:
+        super().__init__(
+            "Payment sent but server reported _payment_status='not_charged'",
+            amount=amount,
+            tx_hash=tx_hash,
+        )
+        self.code = "PAYMENT_NOT_CHARGED"
+
+
+class PaymentRefundedError(PaymentError):
+    """Server returned HTTP 200 but the payment was refunded automatically.
+
+    The backend verified the payment and then refunded it because the upstream
+    response was invalid. The budget tracking is reversed automatically.
+    """
+
+    def __init__(self, tx_hash: str | None = None, amount: float | None = None) -> None:
+        super().__init__(
+            "Payment refunded by server (_payment_status='refunded')",
+            amount=amount,
+            tx_hash=tx_hash,
+        )
+        self.code = "PAYMENT_REFUNDED"
+
+
 class ApiError(BazaarError):
     """Backend API returned an error."""
 

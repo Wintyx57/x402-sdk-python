@@ -18,7 +18,8 @@ def test_payment_handler_init():
 def test_payment_handler_skale():
     key = "0x" + "cd" * 32
     handler = PaymentHandler(key, "skale")
-    assert handler.chain_config.usdc_decimals == 18
+    # on-chain decimals() returns 6 — P0 fix (was incorrectly 18)
+    assert handler.chain_config.usdc_decimals == 6
 
 
 def test_should_use_facilitator_polygon():

@@ -55,7 +55,7 @@ CHAINS: dict[Network, ChainConfig] = {
     "skale": ChainConfig(
         chain_id=1187947933,
         usdc_contract="0x85889c8c714505E0c94b30fcfcF64fE3Ac8FCb20",
-        usdc_decimals=18,
+        usdc_decimals=6,
         rpc_urls=[
             "https://skale-base.skalenodes.com/v1/base",
             "https://1187947933.rpc.thirdweb.com",
